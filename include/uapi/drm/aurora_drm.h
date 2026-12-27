@@ -278,6 +278,19 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
 
+/*
+ * DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS: Classic 27.2: struct
+ * drm_aurora_pkt_compute's prior_render_ta counts renders back from the packet
+ * (1 to 2^32 - 1; 0 waits for none) and waits for that render's tiling/vertex
+ * (TA) completion only, without waiting for its fragment stage. If
+ * prior_render_ta names a render newer than prior_render, the kernel emits an
+ * additional TA-stamp barrier alongside any fragment barrier from prior_render.
+ * Without this bit, a nonzero prior_render_ta is refused with EINVAL.
+ * Defined after enum drm_aurora_feat_compat_flags so the enum keeps its 32-bit
+ * type.
+ */
+#define DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS		((1ULL) << 32)
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */
@@ -813,7 +826,10 @@ struct drm_aurora_pkt_compute {
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
-	__u32 pad;
+	/* Renders back to the one waited for on TA completion only (0: none).
+	 * Requires DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS; MBZ without it.
+	 */
+	__u32 prior_render_ta;
 	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
 	__u32 sampler_count;
 	__u32 pad1;
