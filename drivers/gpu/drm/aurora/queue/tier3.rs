@@ -69,8 +69,15 @@ impl Queue {
         last_fence: Option<Fence>,
         ext_fences: &[Option<Fence>],
     ) -> ([Option<Fence>; OUT_LEAVES], usize) {
+        const _: () = assert!(crate::v27_2_rt::COMP_QUEUES == 4);
         Self::tier3_merge_out_fences(
-            &[&g.tier3_render_fence, &g.tier3_comp_fence],
+            &[
+                &g.tier3_render_fence,
+                &g.tier3_comp_fences[0],
+                &g.tier3_comp_fences[1],
+                &g.tier3_comp_fences[2],
+                &g.tier3_comp_fences[3],
+            ],
             ext_fences,
             last_fence,
         )
@@ -159,6 +166,7 @@ impl Queue {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_tier3_cmd(
         &self,
         g: &mut QueueInner,
@@ -166,6 +174,7 @@ impl Queue {
         ts_list: &mut KVec<(u32, KBox<TsDropNode>)>,
         pending_db: &mut u8,
         ext_waits: &crate::v27_2_rt::Tier3HwWaits,
+        ext_live: usize,
         ext_applied_mask: &mut u8,
         no_query_access: bool,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
@@ -186,13 +195,14 @@ impl Queue {
             .position(|(end, _)| *end == cmd.end_cons)
             .map(|pos| ts_list.swap_remove(pos).1);
         let had_ts = ts_node.is_some();
+        let mut chosen_comp_qi = 0usize;
         let res = if is_compute {
             if let Some(wf) = tier3_compute_ts_barrier(
                 cmd.compute.compute_flags,
                 cmd.compute.prior_render,
                 cmd.compute.prior_compute,
                 &mut g.tier3_render_ts_fence,
-                &mut g.tier3_comp_ts_fence,
+                &mut g.tier3_comp_ts_fences,
                 &mut g.foreign_ts_writers,
             ) {
                 if let Some(ts) = ts_node {
@@ -200,11 +210,32 @@ impl Queue {
                 }
                 return Ok(Tier3Submit::Wait(wf));
             }
-            let mut sticky_qi = g
-                .tier3_comp_fence
-                .as_ref()
-                .filter(|f| !shim::fence_is_signaled(f.raw()))
-                .and(g.tier3_comp_qi);
+            let live_comps = g
+                .tier3_comp_fences
+                .iter()
+                .filter(|slot| slot.as_ref().is_some_and(|f| !shim::fence_is_signaled(f.raw())))
+                .count();
+            let first_live_comp = g
+                .tier3_comp_qi
+                .filter(|&qi| {
+                    g.tier3_comp_fences[qi]
+                        .as_ref()
+                        .is_some_and(|f| !shim::fence_is_signaled(f.raw()))
+                })
+                .or_else(|| {
+                    (0..crate::v27_2_rt::COMP_QUEUES).find(|&qi| {
+                        g.tier3_comp_fences[qi]
+                            .as_ref()
+                            .is_some_and(|f| !shim::fence_is_signaled(f.raw()))
+                    })
+                });
+            let mut sticky_qi = if cmd.compute.prior_compute == 0
+                && live_comps + 1 + ext_live < OUT_LEAVES
+            {
+                None
+            } else {
+                first_live_comp
+            };
             let already_covered = sticky_qi.is_some_and(|qi| {
                 (*ext_applied_mask & (1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi])) != 0
             });
@@ -216,6 +247,21 @@ impl Queue {
             let cmd_no_query = (cmd.compute.compute_flags
                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
                 != 0;
+            if cmd.compute.prior_compute != 0 {
+                for (oqi, slot) in g.tier3_comp_fences.iter().enumerate() {
+                    if Some(oqi) == sticky_qi {
+                        continue;
+                    }
+                    if let Some(f) = slot.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
+                        if gen == 0 || !comp_waits.adopt_fence(f, self.vm.id, cmd_no_query, false) {
+                            if let Some(ts) = ts_node {
+                                let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                            }
+                            return Ok(Tier3Submit::Wait(f.clone()));
+                        }
+                    }
+                }
+            }
             if Self::tier3_compute_waits_prior_render(cmd) {
                 if let Some(f) = g
                     .tier3_render_fence
@@ -243,6 +289,7 @@ impl Queue {
             if matches!(r, Ok(Tier3Submit::Submitted(_))) {
                 g.tier3_comp_qi = sticky_qi;
                 if let Some(qi) = sticky_qi {
+                    chosen_comp_qi = qi;
                     *ext_applied_mask |= 1u8 << crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
                 }
             }
@@ -273,24 +320,22 @@ impl Queue {
                 }
             }
             if Self::tier3_render_waits_prior_compute(cmd) {
-                if let Some(f) = g
-                    .tier3_comp_fence
-                    .as_ref()
-                    .filter(|f| !shim::fence_is_signaled(f.raw()))
-                {
-                    let target = if cmd.render.ta_prior_compute != 0 {
-                        &mut ta_waits
-                    } else {
-                        &mut fs_waits
-                    };
-                    if gen == 0
-                        || self.fw.tier3_render_waits_on_cpu()
-                        || !target.adopt_fence(f, self.vm.id, no_query_access, false)
-                    {
-                        if let Some(ts) = ts_node {
-                            let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                let target = if cmd.render.ta_prior_compute != 0 {
+                    &mut ta_waits
+                } else {
+                    &mut fs_waits
+                };
+                for slot in g.tier3_comp_fences.iter() {
+                    if let Some(f) = slot.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
+                        if gen == 0
+                            || self.fw.tier3_render_waits_on_cpu()
+                            || !target.adopt_fence(f, self.vm.id, no_query_access, false)
+                        {
+                            if let Some(ts) = ts_node {
+                                let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                            }
+                            return Ok(Tier3Submit::Wait(f.clone()));
                         }
-                        return Ok(Tier3Submit::Wait(f.clone()));
                     }
                 }
             }
@@ -333,9 +378,9 @@ impl Queue {
         }
         if let Ok(Tier3Submit::Submitted(ref f)) = res {
             if is_compute {
-                g.tier3_comp_fence = Some(f.clone());
+                g.tier3_comp_fences[chosen_comp_qi] = Some(f.clone());
                 if had_ts {
-                    g.tier3_comp_ts_fence = Some(f.clone());
+                    g.tier3_comp_ts_fences[chosen_comp_qi] = Some(f.clone());
                 }
             } else {
                 g.tier3_render_fence = Some(f.clone());
@@ -425,6 +470,7 @@ impl Queue {
             self.fw.poke_clpc();
             self.vm.mark_binding_published();
         }
+        let ext_live = ext_fences.iter().flatten().count();
         let mut pending_db = 0u8;
         let mut ext_applied_mask = 0u8;
         let mut last_fence: Option<Fence> = None;
@@ -436,6 +482,7 @@ impl Queue {
                 &mut d.ts_writes,
                 &mut pending_db,
                 &ext_waits,
+                ext_live,
                 &mut ext_applied_mask,
                 d_no_query,
             ) {
@@ -679,17 +726,27 @@ impl Queue {
         if must_defer {
             defer_from = Some((0, None));
         } else {
+            let ext_live = ext_fences.iter().flatten().count();
             let has_render = Self::tier3_has_render_cmd(&cmds)
                 || g.tier3_render_fence
                     .as_ref()
                     .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
-            let has_compute = cmds.iter().any(|c| {
-                u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
-            }) || g
-                .tier3_comp_fence
-                .as_ref()
-                .is_some_and(|f| !shim::fence_is_signaled(f.raw()));
-            if ((has_render && has_compute) || !ext_waits.is_empty()) && out.fence.is_none() {
+            let comp_cmds = cmds
+                .iter()
+                .filter(|c| {
+                    u32::from(c.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                })
+                .count();
+            let live_comps = g
+                .tier3_comp_fences
+                .iter()
+                .filter(|slot| slot.as_ref().is_some_and(|f| !shim::fence_is_signaled(f.raw())))
+                .count();
+            let has_compute = comp_cmds > 0 || live_comps > 0;
+            let multi_comp = comp_cmds + live_comps > 1;
+            if ((has_render && has_compute) || multi_comp || ext_live != 0)
+                && out.fence.is_none()
+            {
                 out.fence = shim::OutFence::new();
                 if out.fence.is_none() {
                     if let Some(mut fb) = cmds_fallback {
@@ -711,6 +768,7 @@ impl Queue {
                         prepared_ts,
                         &mut pending_db,
                         &ext_waits,
+                        ext_live,
                         &mut ext_applied_mask,
                         kick_no_query_access,
                     ) {

@@ -612,7 +612,7 @@ pub(crate) fn tier3_compute_ts_barrier(
     prior_render: u64,
     prior_compute: u64,
     render_ts_fence: &mut Option<Fence>,
-    comp_ts_fence: &mut Option<Fence>,
+    comp_ts_fences: &mut [Option<Fence>],
     foreign_ts_writers: &mut ForeignTsWriters,
 ) -> Option<Fence> {
     if !compute_needs_ts_barrier(true, compute_flags) {
@@ -623,8 +623,12 @@ pub(crate) fn tier3_compute_ts_barrier(
         TsBarrier::Pass => {}
         TsBarrier::Wait(rf) => return Some(rf),
     }
-    match ts_barrier(prior_compute != 0, core::slice::from_ref(comp_ts_fence)) {
-        TsBarrier::Clear => *comp_ts_fence = None,
+    match ts_barrier(prior_compute != 0, comp_ts_fences) {
+        TsBarrier::Clear => {
+            for slot in comp_ts_fences.iter_mut() {
+                *slot = None;
+            }
+        }
         TsBarrier::Pass => {}
         TsBarrier::Wait(cf) => return Some(cf),
     }

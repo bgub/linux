@@ -45,14 +45,54 @@ pub(crate) fn select_sksm_compute_channel<'a>(
     }
 }
 
+pub(crate) fn compute_prior_can_fan_out(
+    cmd: &DecodedCmd, comp_log: &ComputeLog, ch0_last_kick: Option<(u32, u64)>,
+    ch0_retired: u64, ch0_vis_clean: bool,
+) -> bool {
+    match cmd.compute.prior_compute {
+        0 => true,
+        1 => false,
+        back => {
+            if !ch0_vis_clean { return false; }
+            match comp_log.compute_prior(cmd.cseq, back, 0) {
+                CompThrough::Nothing => true,
+                CompThrough::At(m) => {
+                    m.stamp <= ch0_retired
+                        || ch0_last_kick.is_none_or(|(_, last_ts)| m.kick < last_ts)
+                }
+                CompThrough::Newest => false,
+            }
+        }
+    }
+}
+
+pub(crate) fn pick_compute_channel_for(
+    cmd: &DecodedCmd, prior_can_fan_out: bool, primary_pending: bool, sustained: bool,
+    chans: &[(usize, u64)], from_kick: bool, can_add: bool,
+) -> Option<usize> {
+    let cost = cmd.compute.compute_flags & ring::COST_MASK;
+    let fans_out = prior_can_fan_out && !primary_pending && compute_spread(cost, sustained);
+    compute_channel(fans_out, chans, from_kick && can_add)
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn pick_compute_channel(
     cmd: &DecodedCmd, primary_pending: bool, sustained: bool, chans: &[(usize, u64)],
     from_kick: bool, can_add: bool,
 ) -> Option<usize> {
-    let cost = cmd.compute.compute_flags & ring::COST_MASK;
-    let fans_out = cmd.compute.prior_compute == 0 && !primary_pending
-        && compute_spread(cost, sustained);
-    compute_channel(fans_out, chans, from_kick && can_add)
+    pick_compute_channel_for(
+        cmd, cmd.compute.prior_compute == 0, primary_pending, sustained, chans, from_kick, can_add,
+    )
+}
+
+pub(crate) const fn compute_burst_channels(channels: usize, fanout_computes: usize) -> usize {
+    if channels <= 1 || fanout_computes < 2 {
+        1
+    } else if fanout_computes < channels {
+        fanout_computes
+    } else {
+        channels
+    }
 }
 
 pub(crate) fn compute_spread(cost: u32, sustained: bool) -> bool {

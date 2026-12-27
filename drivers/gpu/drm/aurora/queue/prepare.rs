@@ -397,6 +397,7 @@ impl Queue {
         }
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
+        let mut fanout_computes = 0usize;
         let mut computes_non_scs = false;
         let mut renders = false;
         let mut render_count = 0usize;
@@ -435,10 +436,18 @@ impl Queue {
             if is_compute {
                 computes = true;
                 let cost = cmd.compute.compute_flags & ring::COST_MASK;
-                if cost != 0 && cmd.compute.prior_compute == 0 && cmd.compute.compute_flags
-                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0
-                    && compute_spread(cost, self.stamp_slot.sustained()) {
-                    channels = COMPUTE_CHANNELS_MAX;
+                let visible = cmd.compute.compute_flags
+                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0;
+                let spread = compute_spread(cost, self.stamp_slot.sustained());
+                if is_m5 && self.spec.compute_visible_completion()
+                    && cmd.compute.prior_compute != 1 && spread
+                {
+                    if cost != 0 && visible {
+                        channels = COMPUTE_CHANNELS_MAX;
+                    }
+                    if self.spec.compute_channels() > 1 || (cost != 0 && visible) {
+                        fanout_computes += 1;
+                    }
                 }
                 if classic {
                     let s = crate::rt::classic::Seeds::compute(
@@ -574,6 +583,7 @@ impl Queue {
             }
             return Ok(prepared_ts);
         }
+        let burst_channels = compute_burst_channels(channels, fanout_computes);
         let g17p_rend_blocks = if renders { self.g17p_render_need()? } else { 0 };
         let has_render_burst = || {
             render_count >= 2
@@ -581,9 +591,9 @@ impl Queue {
                 && (0..decoded.cmds.len()).any(|ci| independent_render_burst(&decoded.cmds, ci))
         };
         if self.prepare_sksm_fast_check(
-            min_room, computes, renders, channels, is_m5, max_g18_comp, max_m5_comp,
-            max_g17p_comp, &render_targets, need_m5_mesh, need_g17p_mesh, large_m5_render,
-            max_m5_rend, g17p_rend_blocks, &has_render_burst,
+            min_room, computes, renders, channels, burst_channels, is_m5, max_g18_comp,
+            max_m5_comp, max_g17p_comp, &render_targets, need_m5_mesh, need_g17p_mesh,
+            large_m5_render, max_m5_rend, g17p_rend_blocks, &has_render_burst,
         ) {
             return Ok(prepared_ts);
         }
@@ -759,14 +769,29 @@ impl Queue {
             }
         }
         if computes && channels > 1 {
-            let want_sib = {
+            let target_ch = {
                 let g = self.inner.lock();
-                g.closed == Closed::Open && !self.vm.is_faulted()
+                if g.closed == Closed::Open && !self.vm.is_faulted()
                     && g.sksm_compute.is_some() && shim::timer_ns() >= g.sibling_backoff_until
-                    && 1 + g.sksm_siblings.len() < channels
-                    && (self.stamp_slot.in_flight() > 0 || !g.backlog[LANE_COMPUTE].is_empty())
+                {
+                    let cur = 1 + g.sksm_siblings.len();
+                    if self.stamp_slot.in_flight() > 0 || !g.backlog[LANE_COMPUTE].is_empty() {
+                        (cur + 1).min(channels).max(burst_channels)
+                    } else {
+                        burst_channels.min(channels)
+                    }
+                } else {
+                    0
+                }
             };
-            if want_sib {
+            loop {
+                let want_sib = {
+                    let g = self.inner.lock();
+                    g.closed == Closed::Open && !self.vm.is_faulted()
+                        && g.sksm_compute.is_some() && shim::timer_ns() >= g.sibling_backoff_until
+                        && 1 + g.sksm_siblings.len() < target_ch
+                };
+                if !want_sib { break; }
                 let sibling = self.quota.claim(QuotaKind::Queue)
                     .and_then(|claim| self.build_compute_sibling(ddev, claim));
                 if let Ok(mut sib) = sibling {
@@ -794,10 +819,14 @@ impl Queue {
                             shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
                         Some(sib)
                     };
-                    if let Some(sib) = rejected { self.unbuild_compute_sibling(sib); }
+                    if let Some(sib) = rejected {
+                        self.unbuild_compute_sibling(sib);
+                        break;
+                    }
                 } else {
                     self.inner.lock().sibling_backoff_until =
                         shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                    break;
                 }
             }
         }
@@ -933,6 +962,7 @@ impl Queue {
         computes: bool,
         renders: bool,
         channels: usize,
+        burst_channels: usize,
         is_m5: bool,
         max_g18_comp: Option<hal400::ComputePoolHwm>,
         max_m5_comp: Option<PoolGeometry>,
@@ -965,7 +995,8 @@ impl Queue {
             }
             if channels > 1
                 && 1 + g.sksm_siblings.len() < channels
-                && self.stamp_slot.in_flight() > 0
+                && (self.stamp_slot.in_flight() > 0
+                    || 1 + g.sksm_siblings.len() < burst_channels)
                 && shim::timer_ns() >= g.sibling_backoff_until
             {
                 return false;

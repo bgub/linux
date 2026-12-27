@@ -1107,9 +1107,9 @@ impl Queue {
         }
         if self.spec.is_tier3() {
             let comp_idle = g
-                .tier3_comp_fence
-                .as_ref()
-                .is_none_or(|f| shim::fence_is_signaled(f.raw()));
+                .tier3_comp_fences
+                .iter()
+                .all(|slot| slot.as_ref().is_none_or(|f| shim::fence_is_signaled(f.raw())));
             let rend_idle = g
                 .tier3_render_fence
                 .as_ref()
@@ -1696,14 +1696,19 @@ impl Queue {
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
         if self.spec.is_tier3() {
-            let (cf, rf) = {
+            let (cfs, rf) = {
                 let mut g = self.inner.lock();
-                g.tier3_comp_ts_fence = None;
+                g.tier3_comp_ts_fences = [const { None }; crate::v27_2_rt::COMP_QUEUES];
                 g.tier3_render_ts_fence = None;
-                (g.tier3_comp_fence.take(), g.tier3_render_fence.take())
+                (
+                    core::array::from_fn::<_, { crate::v27_2_rt::COMP_QUEUES }, _>(|i| {
+                        g.tier3_comp_fences[i].take()
+                    }),
+                    g.tier3_render_fence.take(),
+                )
             };
             let mut quarantined = false;
-            for f in [cf, rf].into_iter().flatten() {
+            for f in Iterator::chain(cfs.into_iter(), core::iter::once(rf)).flatten() {
                 if !shim::fence_is_signaled(f.raw())
                     && shim::fence_wait_uninterruptible(f.raw(), 2000).is_err()
                 {

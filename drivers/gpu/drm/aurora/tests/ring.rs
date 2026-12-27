@@ -759,6 +759,67 @@ mod suite {
     }
 
     #[test]
+    fn test_sksm_compute_dag_and_burst_fanout() {
+        use queue::{
+            compute_burst_channels, compute_prior_can_fan_out, pick_compute_channel_for,
+            ComputeLog, ComputeMark,
+        };
+        eqs!(
+            compute_burst_channels(1, 4) => 1,
+            compute_burst_channels(3, 0) => 1,
+            compute_burst_channels(3, 1) => 1,
+            compute_burst_channels(3, 2) => 2,
+            compute_burst_channels(3, 3) => 3,
+            compute_burst_channels(3, 5) => 3,
+        );
+        let mut log = ok!(ComputeLog::new());
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.cseq = 3;
+        cmd.compute.prior_compute = 0;
+        checks!(compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 0, false));
+        cmd.compute.prior_compute = 1;
+        checks!(!compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 0, true));
+
+        /* cseq 1 ran on ch 1, cseq 2 ran on ch 0: cseq 3 with prior_compute=2 depends only on
+         * cseq <= 1 (CompThrough::Nothing on ch 0), so it can fan out when ch0_vis_clean. */
+        log.note(ComputeMark { seq: 1, kick: 50, stamp: 1, ch: 1 });
+        log.note(ComputeMark { seq: 2, kick: 100, stamp: 2, ch: 0 });
+        cmd.compute.prior_compute = 2;
+        checks!(
+            compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 0, true),
+            !compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 0, false),
+        );
+
+        /* cseq 3 on ch 0 (kick=100) and cseq 4 on ch 0 (kick=200): cseq 5 with prior_compute=2
+         * depends on cseq 3 (kick=100 < ch0 last_ts=200), so it fans out off ch 0. */
+        log.note(ComputeMark { seq: 3, kick: 100, stamp: 3, ch: 0 });
+        log.note(ComputeMark { seq: 4, kick: 200, stamp: 4, ch: 0 });
+        cmd.cseq = 5;
+        cmd.compute.prior_compute = 2;
+        checks!(compute_prior_can_fan_out(&cmd, &log, Some((10, 200)), 0, true));
+
+        /* If cseq 4 was instead on ch 1 so ch 0's newest kick IS cseq 3 (kick=100), keep cseq 5
+         * on ch 0 while cseq 3 is unretired, and allow fan-out once cseq 3 retires. */
+        checks!(
+            !compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 2, true),
+            compute_prior_can_fan_out(&cmd, &log, Some((10, 100)), 3, true),
+        );
+
+        /* Log wrap returning CompThrough::Newest refuses fan-out. */
+        log.note(ComputeMark { seq: 200, kick: 900, stamp: 90, ch: 1 });
+        cmd.cseq = 202;
+        cmd.compute.prior_compute = 2;
+        checks!(!compute_prior_can_fan_out(&cmd, &log, Some((10, 900)), 0, true));
+
+        /* pick_compute_channel_for routes prior_can_fan_out=true to the less-loaded sibling. */
+        let chans = [(2, 1), (0, 0), (1, 2)];
+        eqs!(
+            pick_compute_channel_for(&cmd, true, false, true, &chans, true, false) => Some(1),
+            pick_compute_channel_for(&cmd, false, false, true, &chans, true, false) => Some(0),
+        );
+    }
+
+    #[test]
     fn test_hal200_render_topology() {
         let mut wide = *ok!(chip::lookup_by_id(0x6041));
         wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;

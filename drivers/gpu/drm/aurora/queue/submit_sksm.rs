@@ -53,12 +53,17 @@ impl Queue {
         let mut chan_deps_len = 0;
         let back = cmd.compute.prior_compute;
         if back != 0 {
-            for (i, sib) in g.sksm_siblings.iter().enumerate() {
-                if sib.slot.in_flight() == 0 { continue; }
-                let ch = i + 1;
+            for ch in 0..=g.sksm_siblings.len() {
+                if ch == comp_ch { continue; }
+                let slot = if ch == 0 {
+                    &*self.stamp_slot
+                } else {
+                    &*g.sksm_siblings[ch - 1].slot
+                };
+                if slot.in_flight() == 0 { continue; }
                 let through = g.comp_log.compute_prior(cmd.cseq, back, ch);
                 if let CompThrough::At(m) = through {
-                    if m.stamp <= sib.slot.retired_lockless() { continue; }
+                    if m.stamp <= slot.retired_lockless() { continue; }
                 }
                 if let Some((q, ts)) = comp_kick_through(g.last_comp_kick[ch], through) {
                     chan_deps[chan_deps_len] = (q, ts, DEP_COMPLETION);

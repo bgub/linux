@@ -1068,8 +1068,14 @@ impl Queue {
                                 for (i, sib) in g.sksm_siblings.iter().enumerate() {
                                     chans[i + 1] = (sib.slot.in_flight(), g.comp_order[i + 1]);
                                 }
-                                pick_compute_channel(
-                                    cmd, fw_waits.primary_pending(prep_rgen),
+                                let ch0_vis_clean = !self.spec.compute_visible_completion()
+                                    || g.comp_visibility[0].pending(&self.stamp_slot).is_none();
+                                let prior_fan_out = compute_prior_can_fan_out(
+                                    cmd, &g.comp_log, g.last_comp_kick[0],
+                                    self.stamp_slot.retired_lockless(), ch0_vis_clean,
+                                );
+                                pick_compute_channel_for(
+                                    cmd, prior_fan_out, fw_waits.primary_pending(prep_rgen),
                                     self.stamp_slot.sustained(), &chans[..bound],
                                     ring_prod.is_some(), false,
                                 ).unwrap_or(0)
